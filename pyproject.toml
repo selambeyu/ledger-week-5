@@ -1,9 +1,15 @@
+[project]
+name = "the_ledger"
+version = "0.1.0"
+requires-python = ">=3.11,<4.0"
+
 [tool.poetry]
 name = "the_ledger"
 version = "0.1.0"
 description = "Agentic Event Store and Enterprise Audit Infrastructure"
-authors = ["Your Name <you@example.com>"]
+authors = ["Melkam Beyene <melkambeyu@gmail.com>"]
 readme = "README.md"
+packages = [{ include = "*", from = "src" }]
 
 [tool.poetry.dependencies]
 python = "^3.11"
