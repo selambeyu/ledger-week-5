@@ -1,35 +1,220 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, ClassVar
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 
 
 class OptimisticConcurrencyError(Exception):
-    """Raised when expected and actual stream versions do not match."""
+    def __init__(
+        self,
+        message: str,
+        *,
+        stream_id: str | None = None,
+        expected_version: int | None = None,
+        actual_version: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.stream_id = stream_id
+        self.expected_version = expected_version
+        self.actual_version = actual_version
 
 
-class Event(BaseModel):
-    event_type: ClassVar[str] = "Event"
+class DomainError(Exception):
+    """Business rule or state machine violation."""
+
+
+class StreamMetadata(BaseModel):
+    stream_id: str
+    aggregate_type: str
+    current_version: int
+    created_at: datetime
+    archived_at: datetime | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class StoredEvent(BaseModel):
+    model_config = {"extra": "allow"}
 
     event_id: UUID
-    occurred_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    stream_id: str
+    stream_position: int
+    global_position: int
+    event_type: str
+    event_version: int
+    payload: dict[str, Any]
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    recorded_at: datetime
+
+    def with_payload(self, payload: dict[str, Any], *, version: int) -> StoredEvent:
+        return self.model_copy(update={"payload": payload, "event_version": version})
+
+
+class BaseEvent(BaseModel):
+    event_type: ClassVar[str] = "BaseEvent"
+    event_version: int = 1
+    event_id: UUID = Field(default_factory=uuid4)
 
     def to_payload(self) -> dict[str, Any]:
-        return self.model_dump(mode="json")
+        d = self.model_dump(mode="json", exclude={"event_id"})
+        d.pop("event_type", None)
+        d.pop("event_version", None)
+        return d
 
 
-class ApplicationSubmitted(Event):
+class ApplicationSubmitted(BaseEvent):
     event_type: ClassVar[str] = "ApplicationSubmitted"
+    application_id: str
+    applicant_id: str
+    requested_amount_usd: Decimal
+    loan_purpose: str
+    submission_channel: str
+    submitted_at: datetime
 
-    application_id: UUID
-    applicant_name: str
+
+class CreditAnalysisRequested(BaseEvent):
+    event_type: ClassVar[str] = "CreditAnalysisRequested"
+    application_id: str
+    assigned_agent_id: str
+    requested_at: datetime
+    priority: str = "NORMAL"
 
 
-class ApplicationApproved(Event):
+class CreditAnalysisCompleted(BaseEvent):
+    event_type: ClassVar[str] = "CreditAnalysisCompleted"
+    event_version: int = 2
+    application_id: str
+    agent_id: str
+    session_id: str
+    model_version: str
+    confidence_score: float
+    risk_tier: str
+    recommended_limit_usd: Decimal
+    analysis_duration_ms: int
+    input_data_hash: str
+
+
+class FraudScreeningCompleted(BaseEvent):
+    event_type: ClassVar[str] = "FraudScreeningCompleted"
+    application_id: str
+    agent_id: str
+    session_id: str
+    fraud_score: float
+    anomaly_flags: list[str] = Field(default_factory=list)
+    screening_model_version: str
+    input_data_hash: str
+
+
+class ComplianceCheckRequested(BaseEvent):
+    event_type: ClassVar[str] = "ComplianceCheckRequested"
+    application_id: str
+    regulation_set_version: str
+    checks_required: list[str]
+
+
+class ComplianceRulePassed(BaseEvent):
+    event_type: ClassVar[str] = "ComplianceRulePassed"
+    application_id: str
+    rule_id: str
+    rule_version: str
+    evaluation_timestamp: datetime
+    evidence_hash: str
+
+
+class ComplianceRuleFailed(BaseEvent):
+    event_type: ClassVar[str] = "ComplianceRuleFailed"
+    application_id: str
+    rule_id: str
+    rule_version: str
+    failure_reason: str
+    remediation_required: bool
+
+
+class DecisionGenerated(BaseEvent):
+    event_type: ClassVar[str] = "DecisionGenerated"
+    event_version: int = 2
+    application_id: str
+    orchestrator_agent_id: str
+    recommendation: str
+    confidence_score: float
+    contributing_agent_sessions: list[str] = Field(default_factory=list)
+    decision_basis_summary: str
+    model_versions: dict[str, str] = Field(default_factory=dict)
+
+
+class HumanReviewCompleted(BaseEvent):
+    event_type: ClassVar[str] = "HumanReviewCompleted"
+    application_id: str
+    reviewer_id: str
+    override: bool
+    final_decision: str
+    override_reason: str | None = None
+    reviewed_at: datetime | None = None
+
+
+class ApplicationApproved(BaseEvent):
     event_type: ClassVar[str] = "ApplicationApproved"
-
-    application_id: UUID
+    application_id: str
+    approved_amount_usd: Decimal
+    interest_rate: float
+    conditions: list[str] = Field(default_factory=list)
     approved_by: str
+    effective_date: str
+
+
+class ApplicationDeclined(BaseEvent):
+    event_type: ClassVar[str] = "ApplicationDeclined"
+    application_id: str
+    decline_reasons: list[str]
+    declined_by: str
+    adverse_action_notice_required: bool
+
+
+class AgentContextLoaded(BaseEvent):
+    event_type: ClassVar[str] = "AgentContextLoaded"
+    agent_id: str
+    session_id: str
+    context_source: str
+    event_replay_from_position: int
+    context_token_count: int
+    model_version: str
+
+
+class AuditIntegrityCheckRun(BaseEvent):
+    event_type: ClassVar[str] = "AuditIntegrityCheckRun"
+    entity_id: str
+    check_timestamp: datetime
+    events_verified_count: int
+    integrity_hash: str
+    previous_hash: str | None = None
+
+
+EVENT_TYPES: dict[str, type[BaseEvent]] = {
+    cls.event_type: cls
+    for cls in (
+        ApplicationSubmitted,
+        CreditAnalysisRequested,
+        CreditAnalysisCompleted,
+        FraudScreeningCompleted,
+        ComplianceCheckRequested,
+        ComplianceRulePassed,
+        ComplianceRuleFailed,
+        DecisionGenerated,
+        HumanReviewCompleted,
+        ApplicationApproved,
+        ApplicationDeclined,
+        AgentContextLoaded,
+        AuditIntegrityCheckRun,
+    )
+}
+
+
+def base_event_from_stored(stored: StoredEvent) -> BaseEvent:
+    cls = EVENT_TYPES.get(stored.event_type)
+    if cls is None:
+        raise ValueError(f"Unknown event_type: {stored.event_type!r}")
+    data = {**stored.payload, "event_id": stored.event_id, "event_version": stored.event_version}
+    return cls.model_validate(data)
