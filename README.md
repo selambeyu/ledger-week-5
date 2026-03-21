@@ -46,7 +46,7 @@ psql "$DATABASE_URL" -f src/schema.sql
 uv run pytest tests/ -v
 ```
 
-Concurrency test uses `InMemoryEventStore` (same OCC rules as `EventStore`). For integration tests against Postgres, set `DATABASE_URL` and use `EventStore(asyncpg.create_pool(os.environ["DATABASE_URL"]))`.
+Concurrency and Gas Town tests use `InMemoryEventStore`. With **`DATABASE_URL`** set, `tests/test_event_store_integration.py` and `tests/test_projections.py` apply `src/schema.sql` and run against Postgres. Destructive **`rebuild_from_scratch`** test runs only if **`LEDGER_ALLOW_DESTRUCTIVE_REBUILD=1`**.
 
 ## Daemon
 
@@ -67,7 +67,6 @@ async def main():
     pool = await asyncpg.create_pool(dsn)
     store = EventStore(pool)
     daemon = ProjectionDaemon(
-        pool,
         store,
         [
             ApplicationSummaryProjection(),
@@ -80,7 +79,9 @@ async def main():
 asyncio.run(main())
 ```
 
-- `await daemon.get_lag()` — global position lag per projection  
-- `await daemon.rebuild_from_scratch()` — truncate read models, reset checkpoints, replay `events`  
+- `await daemon.get_lag()` — global-position lag per projection  
+- `await daemon.get_lag_ms()` — wall-clock lag (ms) from latest event `recorded_at` vs checkpoint  
+- `await daemon.rebuild_from_scratch()` — truncate read models (including `application_orchestrator`), reset checkpoints, replay `events`  
 - `await ComplianceAuditView.get_compliance_at(pool, app_id, ts)` — regulatory time-travel using snapshot rows  
+- `await ComplianceAuditView.get_projection_lag_ms(pool)` — compliance projection lag in ms  
 
