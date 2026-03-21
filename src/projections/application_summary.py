@@ -11,6 +11,7 @@ class ApplicationSummaryProjection:
     subscribed = frozenset(
         {
             "ApplicationSubmitted",
+            "CreditAnalysisRequested",
             "CreditAnalysisCompleted",
             "FraudScreeningCompleted",
             "ComplianceRulePassed",
@@ -46,6 +47,25 @@ class ApplicationSummaryProjection:
                 app_id,
                 event.payload.get("applicant_id"),
                 event.payload.get("requested_amount_usd"),
+                event.event_type,
+                event.recorded_at,
+            )
+            return
+
+        if event.event_type == "CreditAnalysisRequested":
+            await conn.execute(
+                """
+                INSERT INTO application_summary (
+                    application_id, state, last_event_type, last_event_at, updated_at
+                )
+                VALUES ($1, 'AWAITING_ANALYSIS', $2, $3, NOW())
+                ON CONFLICT (application_id) DO UPDATE SET
+                    state = 'AWAITING_ANALYSIS',
+                    last_event_type = EXCLUDED.last_event_type,
+                    last_event_at = EXCLUDED.last_event_at,
+                    updated_at = NOW()
+                """,
+                app_id,
                 event.event_type,
                 event.recorded_at,
             )
@@ -114,13 +134,23 @@ class ApplicationSummaryProjection:
 
         if event.event_type == "DecisionGenerated":
             sessions = event.payload.get("contributing_agent_sessions") or []
+            rec = (event.payload.get("recommendation") or "").upper()
+            conf = float(event.payload.get("confidence_score") or 0)
+            if conf < 0.6:
+                rec = "REFER"
+            if rec == "APPROVE":
+                st = "APPROVED_PENDING_HUMAN"
+            elif rec == "DECLINE":
+                st = "DECLINED_PENDING_HUMAN"
+            else:
+                st = "APPROVED_PENDING_HUMAN"
             await conn.execute(
                 """
                 INSERT INTO application_summary (
                     application_id, state, decision, last_event_type, last_event_at,
                     agent_sessions_completed, updated_at
                 )
-                VALUES ($1, 'PENDING_DECISION', $2, $3, $4, $5::text[], NOW())
+                VALUES ($1, $2, $3, $4, $5, $6::text[], NOW())
                 ON CONFLICT (application_id) DO UPDATE SET
                     decision = EXCLUDED.decision,
                     state = EXCLUDED.state,
@@ -130,7 +160,8 @@ class ApplicationSummaryProjection:
                     updated_at = NOW()
                 """,
                 app_id,
-                event.payload.get("recommendation"),
+                st,
+                rec,
                 event.event_type,
                 event.recorded_at,
                 sessions,
@@ -138,13 +169,18 @@ class ApplicationSummaryProjection:
             return
 
         if event.event_type == "HumanReviewCompleted":
+            fd = (event.payload.get("final_decision") or "").upper()
+            if fd in ("APPROVED", "APPROVE"):
+                st = "FINAL_APPROVED"
+            else:
+                st = "FINAL_DECLINED"
             await conn.execute(
                 """
                 INSERT INTO application_summary (
                     application_id, state, human_reviewer_id, final_decision_at,
                     decision, last_event_type, last_event_at, updated_at
                 )
-                VALUES ($1, 'HUMAN_REVIEWED', $2, $3, $4, $5, $6, NOW())
+                VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
                 ON CONFLICT (application_id) DO UPDATE SET
                     human_reviewer_id = EXCLUDED.human_reviewer_id,
                     final_decision_at = EXCLUDED.final_decision_at,
@@ -155,6 +191,7 @@ class ApplicationSummaryProjection:
                     updated_at = NOW()
                 """,
                 app_id,
+                st,
                 event.payload.get("reviewer_id"),
                 event.recorded_at,
                 event.payload.get("final_decision"),

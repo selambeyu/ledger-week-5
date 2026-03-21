@@ -132,6 +132,23 @@ class ComplianceAuditView:
             )
 
     @staticmethod
+    async def get_projection_lag_ms(pool: asyncpg.Pool) -> float:
+        async with pool.acquire() as conn:
+            head = await conn.fetchrow(
+                "SELECT recorded_at FROM events ORDER BY global_position DESC LIMIT 1"
+            )
+            row = await conn.fetchrow(
+                """
+                SELECT last_event_recorded_at FROM projection_checkpoints
+                WHERE projection_name = 'compliance_audit'
+                """
+            )
+        if not head or not row or row["last_event_recorded_at"] is None:
+            return 0.0
+        delta = head["recorded_at"] - row["last_event_recorded_at"]
+        return max(0.0, delta.total_seconds() * 1000.0)
+
+    @staticmethod
     async def get_current_compliance(pool: asyncpg.Pool, application_id: str) -> dict[str, Any] | None:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 import asyncpg
@@ -38,7 +39,6 @@ def _stored_from_row(row: asyncpg.Record) -> StoredEvent:
 class ProjectionDaemon:
     def __init__(
         self,
-        pool: asyncpg.Pool,
         store: EventStore,
         projections: list[Projection],
         *,
@@ -46,7 +46,10 @@ class ProjectionDaemon:
         batch_size: int = 500,
         max_retries: int = 3,
     ) -> None:
-        self._pool = pool
+        pool = store.pool
+        if pool is None:
+            raise TypeError("ProjectionDaemon requires EventStore backed by asyncpg.Pool")
+        self._pool: asyncpg.Pool = pool
         self._store = store
         self._projections = projections
         self._poll_interval_ms = poll_interval_ms
@@ -97,6 +100,7 @@ class ProjectionDaemon:
 
         for row in rows:
             ev = _stored_from_row(row)
+            rec_at: datetime = ev.recorded_at
             async with self._pool.acquire() as conn:
                 async with conn.transaction():
                     fresh = await self._ensure_checkpoints(conn)
@@ -125,11 +129,14 @@ class ProjectionDaemon:
                         await conn.execute(
                             """
                             UPDATE projection_checkpoints
-                            SET last_position = $2, updated_at = NOW()
+                            SET last_position = $2,
+                                last_event_recorded_at = $3,
+                                updated_at = NOW()
                             WHERE projection_name = $1
                             """,
                             p.name,
                             ev.global_position,
+                            rec_at,
                         )
                         fresh[p.name] = ev.global_position
         return True
@@ -143,6 +150,29 @@ class ProjectionDaemon:
                 out[name] = max(0, head - lp)
         return out
 
+    async def get_lag_ms(self) -> dict[str, float]:
+        async with self._pool.acquire() as conn:
+            head_row = await conn.fetchrow(
+                "SELECT recorded_at FROM events ORDER BY global_position DESC LIMIT 1"
+            )
+            head_ts = head_row["recorded_at"] if head_row else None
+            out: dict[str, float] = {}
+            for p in self._projections:
+                row = await conn.fetchrow(
+                    """
+                    SELECT last_event_recorded_at FROM projection_checkpoints
+                    WHERE projection_name = $1
+                    """,
+                    p.name,
+                )
+                cp_ts = row["last_event_recorded_at"] if row else None
+                if head_ts is None or cp_ts is None:
+                    out[p.name] = 0.0
+                else:
+                    delta = head_ts - cp_ts
+                    out[p.name] = max(0.0, delta.total_seconds() * 1000.0)
+            return out
+
     async def run_forever(self) -> None:
         self._running = True
         while self._running:
@@ -154,16 +184,21 @@ class ProjectionDaemon:
 
     async def rebuild_from_scratch(self) -> None:
         async with self._pool.acquire() as conn:
-            await conn.execute("TRUNCATE application_summary, agent_performance_ledger")
+            await conn.execute(
+                "TRUNCATE application_summary, agent_performance_ledger, application_orchestrator"
+            )
             await conn.execute(
                 "TRUNCATE compliance_audit_current, compliance_audit_snapshots"
             )
             for p in self._projections:
                 await conn.execute(
                     """
-                    INSERT INTO projection_checkpoints (projection_name, last_position)
-                    VALUES ($1, 0)
-                    ON CONFLICT (projection_name) DO UPDATE SET last_position = 0, updated_at = NOW()
+                    INSERT INTO projection_checkpoints (projection_name, last_position, last_event_recorded_at)
+                    VALUES ($1, 0, NULL)
+                    ON CONFLICT (projection_name) DO UPDATE SET
+                        last_position = 0,
+                        last_event_recorded_at = NULL,
+                        updated_at = NOW()
                     """,
                     p.name,
                 )
