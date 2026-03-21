@@ -39,6 +39,57 @@ def _json_dumps(data: dict[str, Any]) -> str:
     return json.dumps(data, default=str)
 
 
+async def _insert_events_and_outbox(
+    conn: asyncpg.Connection,
+    *,
+    stream_id: str,
+    events: list[BaseEvent],
+    start_pos: int,
+    base_meta: dict[str, Any],
+    outbox_destination: str,
+) -> int:
+    new_version = start_pos - 1
+    for i, ev in enumerate(events):
+        pos = start_pos + i
+        meta = dict(base_meta)
+        payload = ev.to_payload()
+        eid = ev.event_id
+        await conn.execute(
+            """
+            INSERT INTO events (
+                event_id, stream_id, stream_position, event_type, event_version,
+                payload, metadata
+            )
+            VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)
+            """,
+            eid,
+            stream_id,
+            pos,
+            ev.event_type,
+            ev.event_version,
+            _json_dumps(payload),
+            _json_dumps(meta),
+        )
+        await conn.execute(
+            """
+            INSERT INTO outbox (event_id, destination, payload)
+            VALUES ($1, $2, $3::jsonb)
+            """,
+            eid,
+            outbox_destination,
+            _json_dumps(
+                {
+                    "stream_id": stream_id,
+                    "stream_position": pos,
+                    "event_type": ev.event_type,
+                    "payload": payload,
+                }
+            ),
+        )
+        new_version = pos
+    return new_version
+
+
 class EventStore:
     def __init__(
         self,
@@ -50,6 +101,10 @@ class EventStore:
         self._pool = pool
         self._upcaster = upcaster
         self._outbox_destination = outbox_destination
+
+    @property
+    def pool(self) -> asyncpg.Pool:
+        return self._pool
 
     def _apply_upcast(self, row: StoredEvent) -> StoredEvent:
         if self._upcaster is None:
@@ -89,79 +144,77 @@ class EventStore:
         if causation_id is not None:
             base_meta["causation_id"] = causation_id
 
+        n = len(events)
         async with self._pool.acquire() as conn:
             async with conn.transaction():
-                row = await conn.fetchrow(
-                    "SELECT current_version FROM event_streams WHERE stream_id = $1 FOR UPDATE",
+                if expected_version == -1:
+                    created = await conn.fetchrow(
+                        """
+                        INSERT INTO event_streams (stream_id, aggregate_type, current_version)
+                        VALUES ($1, $2, 0)
+                        ON CONFLICT (stream_id) DO NOTHING
+                        RETURNING current_version
+                        """,
+                        stream_id,
+                        _aggregate_type_for_stream(stream_id),
+                    )
+                    if created is None:
+                        row = await conn.fetchrow(
+                            "SELECT current_version FROM event_streams WHERE stream_id = $1",
+                            stream_id,
+                        )
+                        actual = int(row["current_version"]) if row else -1
+                        raise OptimisticConcurrencyError(
+                            f"OCC on {stream_id!r}: expected {expected_version}, actual {actual}",
+                            stream_id=stream_id,
+                            expected_version=expected_version,
+                            actual_version=actual,
+                        )
+                    new_version = await _insert_events_and_outbox(
+                        conn,
+                        stream_id=stream_id,
+                        events=events,
+                        start_pos=1,
+                        base_meta=base_meta,
+                        outbox_destination=self._outbox_destination,
+                    )
+                    await conn.execute(
+                        "UPDATE event_streams SET current_version = $2 WHERE stream_id = $1",
+                        stream_id,
+                        new_version,
+                    )
+                    return new_version
+
+                bumped = await conn.fetchrow(
+                    """
+                    UPDATE event_streams
+                    SET current_version = current_version + $3
+                    WHERE stream_id = $1 AND current_version = $2
+                    RETURNING current_version
+                    """,
                     stream_id,
+                    expected_version,
+                    n,
                 )
-                actual = int(row["current_version"]) if row else -1
-                if actual != expected_version:
+                if bumped is None:
+                    row = await conn.fetchrow(
+                        "SELECT current_version FROM event_streams WHERE stream_id = $1",
+                        stream_id,
+                    )
+                    actual = int(row["current_version"]) if row else -1
                     raise OptimisticConcurrencyError(
                         f"OCC on {stream_id!r}: expected {expected_version}, actual {actual}",
                         stream_id=stream_id,
                         expected_version=expected_version,
                         actual_version=actual,
                     )
-
-                if row is None:
-                    await conn.execute(
-                        """
-                        INSERT INTO event_streams (stream_id, aggregate_type, current_version)
-                        VALUES ($1, $2, 0)
-                        """,
-                        stream_id,
-                        _aggregate_type_for_stream(stream_id),
-                    )
-                    current = 0
-                else:
-                    current = actual
-
-                start_pos = current + 1
-                new_version = current
-                for i, ev in enumerate(events):
-                    pos = start_pos + i
-                    meta = dict(base_meta)
-                    payload = ev.to_payload()
-                    eid = ev.event_id
-                    await conn.execute(
-                        """
-                        INSERT INTO events (
-                            event_id, stream_id, stream_position, event_type, event_version,
-                            payload, metadata
-                        )
-                        VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb)
-                        """,
-                        eid,
-                        stream_id,
-                        pos,
-                        ev.event_type,
-                        ev.event_version,
-                        _json_dumps(payload),
-                        _json_dumps(meta),
-                    )
-                    await conn.execute(
-                        """
-                        INSERT INTO outbox (event_id, destination, payload)
-                        VALUES ($1, $2, $3::jsonb)
-                        """,
-                        eid,
-                        self._outbox_destination,
-                        _json_dumps(
-                            {
-                                "stream_id": stream_id,
-                                "stream_position": pos,
-                                "event_type": ev.event_type,
-                                "payload": payload,
-                            }
-                        ),
-                    )
-                    new_version = pos
-
-                await conn.execute(
-                    "UPDATE event_streams SET current_version = $2 WHERE stream_id = $1",
-                    stream_id,
-                    new_version,
+                new_version = await _insert_events_and_outbox(
+                    conn,
+                    stream_id=stream_id,
+                    events=events,
+                    start_pos=expected_version + 1,
+                    base_meta=base_meta,
+                    outbox_destination=self._outbox_destination,
                 )
                 return new_version
 
@@ -422,3 +475,7 @@ class InMemoryEventStore:
 
     async def latest_global_position(self) -> int:
         return self._global[-1].global_position if self._global else 0
+
+    @property
+    def pool(self) -> None:
+        return None

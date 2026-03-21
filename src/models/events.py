@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Mapping
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
@@ -16,15 +16,50 @@ class OptimisticConcurrencyError(Exception):
         stream_id: str | None = None,
         expected_version: int | None = None,
         actual_version: int | None = None,
+        suggested_action: str = "reload_stream_and_retry",
     ) -> None:
         super().__init__(message)
         self.stream_id = stream_id
         self.expected_version = expected_version
         self.actual_version = actual_version
+        self.suggested_action = suggested_action
+
+    def to_error_dict(self) -> dict[str, Any]:
+        return {
+            "error_type": "OptimisticConcurrencyError",
+            "message": str(self),
+            "stream_id": self.stream_id,
+            "expected_version": self.expected_version,
+            "actual_version": self.actual_version,
+            "suggested_action": self.suggested_action,
+        }
 
 
 class DomainError(Exception):
-    """Business rule or state machine violation."""
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        field: str | None = None,
+        details: Mapping[str, Any] | None = None,
+        suggested_action: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.field = field
+        self.details = dict(details) if details else {}
+        self.suggested_action = suggested_action
+
+    def to_error_dict(self) -> dict[str, Any]:
+        return {
+            "error_type": "DomainError",
+            "message": str(self),
+            "code": self.code,
+            "field": self.field,
+            "details": self.details,
+            "suggested_action": self.suggested_action,
+        }
 
 
 class StreamMetadata(BaseModel):
