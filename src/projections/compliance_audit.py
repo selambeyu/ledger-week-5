@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from typing import Any
+
+import asyncpg
+
+from src.models.events import StoredEvent
+
+
+class ComplianceAuditView:
+    """
+    Regulatory read model + time-travel via snapshot rows (one per processed compliance event).
+    """
+
+    name = "compliance_audit"
+
+    subscribed = frozenset(
+        {
+            "ComplianceCheckRequested",
+            "ComplianceRulePassed",
+            "ComplianceRuleFailed",
+        }
+    )
+
+    async def apply(self, conn: asyncpg.Connection, event: StoredEvent) -> None:
+        app_id = event.payload.get("application_id")
+        if not app_id:
+            return
+
+        if event.event_type == "ComplianceCheckRequested":
+            await conn.execute(
+                """
+                INSERT INTO compliance_audit_current (
+                    application_id, regulation_version, checks_required, passed_rules, failed_rules,
+                    status, last_global_position, updated_at
+                )
+                VALUES ($1, $2, $3::text[], '[]'::jsonb, '[]'::jsonb, 'PENDING', $4, NOW())
+                ON CONFLICT (application_id) DO UPDATE SET
+                    regulation_version = EXCLUDED.regulation_version,
+                    checks_required = EXCLUDED.checks_required,
+                    last_global_position = EXCLUDED.last_global_position,
+                    updated_at = NOW()
+                """,
+                app_id,
+                event.payload.get("regulation_set_version"),
+                event.payload.get("checks_required") or [],
+                event.global_position,
+            )
+        elif event.event_type == "ComplianceRulePassed":
+            row = await conn.fetchrow(
+                "SELECT passed_rules, failed_rules, checks_required, regulation_version FROM compliance_audit_current WHERE application_id = $1",
+                app_id,
+            )
+            if not row:
+                return
+            pr = row["passed_rules"]
+            passed = list(pr) if isinstance(pr, list) else json.loads(pr or "[]")
+            entry = {
+                "rule_id": event.payload.get("rule_id"),
+                "rule_version": event.payload.get("rule_version"),
+                "evidence_hash": event.payload.get("evidence_hash"),
+                "at": event.recorded_at.isoformat(),
+            }
+            passed.append(entry)
+            fr_old = row["failed_rules"]
+            failed = list(fr_old) if isinstance(fr_old, list) else json.loads(fr_old or "[]")
+            req = list(row["checks_required"]) if row else []
+            status = "CLEAR" if req and all(any(p.get("rule_id") == r for p in passed) for r in req) else "PENDING"
+            await conn.execute(
+                """
+                UPDATE compliance_audit_current SET
+                    passed_rules = $2::jsonb,
+                    status = $3,
+                    last_global_position = $4,
+                    updated_at = NOW()
+                WHERE application_id = $1
+                """,
+                app_id,
+                json.dumps(passed),
+                status,
+                event.global_position,
+            )
+        elif event.event_type == "ComplianceRuleFailed":
+            row = await conn.fetchrow(
+                "SELECT failed_rules FROM compliance_audit_current WHERE application_id = $1",
+                app_id,
+            )
+            if not row:
+                return
+            fr = row["failed_rules"]
+            failed = list(fr) if isinstance(fr, list) else json.loads(fr or "[]")
+            failed.append(
+                {
+                    "rule_id": event.payload.get("rule_id"),
+                    "rule_version": event.payload.get("rule_version"),
+                    "reason": event.payload.get("failure_reason"),
+                    "at": event.recorded_at.isoformat(),
+                }
+            )
+            await conn.execute(
+                """
+                UPDATE compliance_audit_current SET
+                    failed_rules = $2::jsonb,
+                    status = 'BLOCKED',
+                    last_global_position = $3,
+                    updated_at = NOW()
+                WHERE application_id = $1
+                """,
+                app_id,
+                json.dumps(failed),
+                event.global_position,
+            )
+
+        row = await conn.fetchrow(
+            "SELECT * FROM compliance_audit_current WHERE application_id = $1",
+            app_id,
+        )
+        if row:
+            state = {k: (v.isoformat() if isinstance(v, datetime) else v) for k, v in dict(row).items()}
+            await conn.execute(
+                """
+                INSERT INTO compliance_audit_snapshots (application_id, effective_at, global_position, state)
+                VALUES ($1, $2, $3, $4::jsonb)
+                ON CONFLICT (application_id, global_position) DO UPDATE SET state = EXCLUDED.state
+                """,
+                app_id,
+                event.recorded_at,
+                event.global_position,
+                json.dumps(state, default=str),
+            )
+
+    @staticmethod
+    async def get_current_compliance(pool: asyncpg.Pool, application_id: str) -> dict[str, Any] | None:
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM compliance_audit_current WHERE application_id = $1",
+                application_id,
+            )
+        return dict(row) if row else None
+
+    @staticmethod
+    async def get_compliance_at(
+        pool: asyncpg.Pool, application_id: str, ts: datetime
+    ) -> dict[str, Any] | None:
+        async with pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT state FROM compliance_audit_snapshots
+                WHERE application_id = $1 AND effective_at <= $2
+                ORDER BY effective_at DESC, global_position DESC
+                LIMIT 1
+                """,
+                application_id,
+                ts,
+            )
+        if not row:
+            return None
+        st = row["state"]
+        return json.loads(st) if isinstance(st, str) else dict(st)
