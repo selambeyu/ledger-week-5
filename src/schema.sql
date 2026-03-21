@@ -103,3 +103,21 @@ CREATE TABLE IF NOT EXISTS compliance_audit_snapshots (
 
 CREATE INDEX IF NOT EXISTS idx_compliance_snapshots_app_time
     ON compliance_audit_snapshots (application_id, effective_at DESC);
+
+CREATE TABLE IF NOT EXISTS application_orchestrator (
+    application_id         TEXT PRIMARY KEY,
+    orchestrator_agent_id  TEXT NOT NULL,
+    model_version          TEXT NOT NULL,
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE projection_checkpoints
+    ADD COLUMN IF NOT EXISTS last_event_recorded_at TIMESTAMPTZ;
+
+ALTER TABLE agent_performance_ledger ADD COLUMN IF NOT EXISTS avg_confidence_score DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE agent_performance_ledger ADD COLUMN IF NOT EXISTS avg_duration_ms DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE agent_performance_ledger ADD COLUMN IF NOT EXISTS approve_rate DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE agent_performance_ledger ADD COLUMN IF NOT EXISTS decline_rate DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE agent_performance_ledger ADD COLUMN IF NOT EXISTS refer_rate DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE agent_performance_ledger ADD COLUMN IF NOT EXISTS human_override_rate DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE agent_performance_ledger ADD COLUMN IF NOT EXISTS human_override_count BIGINT NOT NULL DEFAULT 0;
