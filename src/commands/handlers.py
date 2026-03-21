@@ -38,25 +38,6 @@ def _agent_stream_id(agent_id: str, session_id: str) -> str:
     return f"agent-{agent_id}-{session_id}"
 
 
-async def _session_processed_application(
-    store: EventStore,
-    application_id: str,
-    agent_id: str,
-    session_id: str,
-) -> bool:
-    sid = _agent_stream_id(agent_id, session_id)
-    events = await store.load_stream(sid)
-    for e in events:
-        if e.event_type not in (
-            "CreditAnalysisCompleted",
-            "FraudScreeningCompleted",
-        ):
-            continue
-        if e.payload.get("application_id") == application_id:
-            return True
-    return False
-
-
 @dataclass(frozen=True)
 class SubmitApplicationCommand:
     application_id: str
@@ -64,13 +45,20 @@ class SubmitApplicationCommand:
     requested_amount_usd: Decimal
     loan_purpose: str
     submission_channel: str
+    correlation_id: str | None = None
+    causation_id: str | None = None
 
 
 async def handle_submit_application(cmd: SubmitApplicationCommand, store: EventStore) -> int:
     stream = f"loan-{cmd.application_id}"
     v = await store.stream_version(stream)
     if v != -1:
-        raise DomainError("Application stream already exists")
+        raise DomainError(
+            "Application stream already exists",
+            code="STREAM_ALREADY_EXISTS",
+            details={"stream": stream},
+            suggested_action="use_existing_application_or_new_id",
+        )
     ev = ApplicationSubmitted(
         application_id=cmd.application_id,
         applicant_id=cmd.applicant_id,
@@ -79,7 +67,13 @@ async def handle_submit_application(cmd: SubmitApplicationCommand, store: EventS
         submission_channel=cmd.submission_channel,
         submitted_at=datetime.now(timezone.utc),
     )
-    return await store.append(stream, [ev], expected_version=-1)
+    return await store.append(
+        stream,
+        [ev],
+        expected_version=-1,
+        correlation_id=cmd.correlation_id,
+        causation_id=cmd.causation_id,
+    )
 
 
 @dataclass(frozen=True)
@@ -87,12 +81,19 @@ class RequestCreditAnalysisCommand:
     application_id: str
     assigned_agent_id: str
     priority: str = "NORMAL"
+    correlation_id: str | None = None
+    causation_id: str | None = None
 
 
 async def handle_request_credit_analysis(cmd: RequestCreditAnalysisCommand, store: EventStore) -> int:
     stream = f"loan-{cmd.application_id}"
     if await store.stream_version(stream) < 0:
-        raise DomainError("Application does not exist")
+        raise DomainError(
+            "Application does not exist",
+            code="APPLICATION_NOT_FOUND",
+            details={"application_id": cmd.application_id},
+            suggested_action="submit_application_first",
+        )
     app = await LoanApplicationAggregate.load(store, cmd.application_id)
     ev = CreditAnalysisRequested(
         application_id=cmd.application_id,
@@ -100,7 +101,13 @@ async def handle_request_credit_analysis(cmd: RequestCreditAnalysisCommand, stor
         requested_at=datetime.now(timezone.utc),
         priority=cmd.priority,
     )
-    return await store.append(stream, [ev], expected_version=app.version)
+    return await store.append(
+        stream,
+        [ev],
+        expected_version=app.version,
+        correlation_id=cmd.correlation_id,
+        causation_id=cmd.causation_id,
+    )
 
 
 @dataclass(frozen=True)
@@ -111,11 +118,13 @@ class StartAgentSessionCommand:
     event_replay_from_position: int
     context_token_count: int
     model_version: str
+    correlation_id: str | None = None
+    causation_id: str | None = None
 
 
 async def handle_start_agent_session(cmd: StartAgentSessionCommand, store: EventStore) -> int:
     stream = _agent_stream_id(cmd.agent_id, cmd.session_id)
-    v = await store.stream_version(stream)
+    session = await AgentSessionAggregate.load(store, cmd.agent_id, cmd.session_id)
     ev = AgentContextLoaded(
         agent_id=cmd.agent_id,
         session_id=cmd.session_id,
@@ -124,7 +133,13 @@ async def handle_start_agent_session(cmd: StartAgentSessionCommand, store: Event
         context_token_count=cmd.context_token_count,
         model_version=cmd.model_version,
     )
-    return await store.append(stream, [ev], expected_version=v)
+    return await store.append(
+        stream,
+        [ev],
+        expected_version=session.version,
+        correlation_id=cmd.correlation_id,
+        causation_id=cmd.causation_id,
+    )
 
 
 @dataclass(frozen=True)
@@ -143,6 +158,7 @@ class CreditAnalysisCompletedCommand:
 
 
 async def handle_credit_analysis_completed(cmd: CreditAnalysisCompletedCommand, store: EventStore) -> int:
+    # Phase 2: load → validate → build events → append; dual stream (agent + loan).
     app = await LoanApplicationAggregate.load(store, cmd.application_id)
     agent = await AgentSessionAggregate.load(store, cmd.agent_id, cmd.session_id)
     app.assert_awaiting_credit_analysis()
@@ -166,19 +182,18 @@ async def handle_credit_analysis_completed(cmd: CreditAnalysisCompletedCommand, 
     )
     ev_agent = CreditAnalysisCompleted(**kw)
     ev_loan = CreditAnalysisCompleted(**kw)
-    av = await store.stream_version(agent_stream)
+
     await store.append(
         agent_stream,
         [ev_agent],
-        expected_version=av,
+        expected_version=agent.version,
         correlation_id=cmd.correlation_id,
         causation_id=cmd.causation_id,
     )
-    lv = await store.stream_version(loan_stream)
     return await store.append(
         loan_stream,
         [ev_loan],
-        expected_version=lv,
+        expected_version=app.version,
         correlation_id=cmd.correlation_id,
         causation_id=cmd.causation_id,
     )
@@ -194,14 +209,23 @@ class FraudScreeningCompletedCommand:
     screening_model_version: str
     input_data: dict[str, Any]
     correlation_id: str | None = None
+    causation_id: str | None = None
 
 
 async def handle_fraud_screening_completed(cmd: FraudScreeningCompletedCommand, store: EventStore) -> int:
     app = await LoanApplicationAggregate.load(store, cmd.application_id)
     agent = await AgentSessionAggregate.load(store, cmd.agent_id, cmd.session_id)
+    app.assert_analysis_complete_before_fraud_screening()
     agent.assert_context_loaded()
+    agent.assert_fraud_not_completed_for(cmd.application_id)
     if not (0.0 <= cmd.fraud_score <= 1.0):
-        raise DomainError("fraud_score must be between 0 and 1")
+        raise DomainError(
+            "fraud_score must be between 0 and 1",
+            code="INVALID_FRAUD_SCORE",
+            field="fraud_score",
+            details={"value": cmd.fraud_score},
+            suggested_action="normalize_fraud_score_to_unit_interval",
+        )
 
     loan_stream = f"loan-{cmd.application_id}"
     agent_stream = _agent_stream_id(cmd.agent_id, cmd.session_id)
@@ -217,19 +241,19 @@ async def handle_fraud_screening_completed(cmd: FraudScreeningCompletedCommand, 
     )
     ev_agent = FraudScreeningCompleted(**kw)
     ev_loan = FraudScreeningCompleted(**kw)
-    av = await store.stream_version(agent_stream)
     await store.append(
         agent_stream,
         [ev_agent],
-        expected_version=av,
+        expected_version=agent.version,
         correlation_id=cmd.correlation_id,
+        causation_id=cmd.causation_id,
     )
-    lv = await store.stream_version(loan_stream)
     return await store.append(
         loan_stream,
         [ev_loan],
-        expected_version=lv,
+        expected_version=app.version,
         correlation_id=cmd.correlation_id,
+        causation_id=cmd.causation_id,
     )
 
 
@@ -238,19 +262,38 @@ class ComplianceCheckCommand:
     application_id: str
     regulation_set_version: str
     checks_required: list[str]
+    correlation_id: str | None = None
+    causation_id: str | None = None
 
 
 async def handle_compliance_check_requested(
     cmd: ComplianceCheckCommand, store: EventStore
 ) -> int:
     stream = f"compliance-{cmd.application_id}"
-    v = await store.stream_version(stream)
+    agg = await ComplianceRecordAggregate.load(store, cmd.application_id)
+    req = frozenset(cmd.checks_required)
+    if agg.checks_required and req != agg.checks_required:
+        raise DomainError(
+            "Regulation set / checks changed mid-flight",
+            code="COMPLIANCE_SET_CHANGED",
+            details={
+                "existing": sorted(agg.checks_required),
+                "requested": sorted(req),
+            },
+            suggested_action="use_consistent_checks_or_new_application",
+        )
     ev = ComplianceCheckRequested(
         application_id=cmd.application_id,
         regulation_set_version=cmd.regulation_set_version,
         checks_required=cmd.checks_required,
     )
-    return await store.append(stream, [ev], expected_version=v)
+    return await store.append(
+        stream,
+        [ev],
+        expected_version=agg.version,
+        correlation_id=cmd.correlation_id,
+        causation_id=cmd.causation_id,
+    )
 
 
 @dataclass(frozen=True)
@@ -262,11 +305,30 @@ class ComplianceRuleResultCommand:
     evidence_hash: str
     failure_reason: str | None = None
     remediation_required: bool = False
+    correlation_id: str | None = None
+    causation_id: str | None = None
 
 
 async def handle_compliance_rule_result(cmd: ComplianceRuleResultCommand, store: EventStore) -> int:
     stream = f"compliance-{cmd.application_id}"
-    v = await store.stream_version(stream)
+    agg = await ComplianceRecordAggregate.load(store, cmd.application_id)
+    if not agg.checks_required:
+        raise DomainError(
+            "No active compliance request for this application",
+            code="NO_COMPLIANCE_REQUEST",
+            suggested_action="call_compliance_check_requested_first",
+        )
+    if cmd.rule_id not in agg.checks_required:
+        raise DomainError(
+            "rule_id is not in the active checks_required set for this application",
+            code="RULE_NOT_IN_ACTIVE_SET",
+            field="rule_id",
+            details={
+                "rule_id": cmd.rule_id,
+                "checks_required": sorted(agg.checks_required),
+            },
+            suggested_action="use_rule_from_current_regulation_set",
+        )
     if cmd.passed:
         ev = ComplianceRulePassed(
             application_id=cmd.application_id,
@@ -283,7 +345,13 @@ async def handle_compliance_rule_result(cmd: ComplianceRuleResultCommand, store:
             failure_reason=cmd.failure_reason or "",
             remediation_required=cmd.remediation_required,
         )
-    return await store.append(stream, [ev], expected_version=v)
+    return await store.append(
+        stream,
+        [ev],
+        expected_version=agg.version,
+        correlation_id=cmd.correlation_id,
+        causation_id=cmd.causation_id,
+    )
 
 
 @dataclass(frozen=True)
@@ -295,21 +363,16 @@ class GenerateDecisionCommand:
     contributing: list[tuple[str, str]]
     decision_basis_summary: str
     model_versions: dict[str, str]
+    correlation_id: str | None = None
+    causation_id: str | None = None
 
 
 async def handle_generate_decision(cmd: GenerateDecisionCommand, store: EventStore) -> int:
     app = await LoanApplicationAggregate.load(store, cmd.application_id)
-    comp = await ComplianceRecordAggregate.load(store, cmd.application_id)
-    comp.assert_can_clear()
-
-    for agent_id, session_id in cmd.contributing:
-        ok = await _session_processed_application(
-            store, cmd.application_id, agent_id, session_id
-        )
-        if not ok:
-            raise DomainError(
-                f"Session agent-{agent_id}-{session_id} has no analysis for this application"
-            )
+    app.assert_ready_for_decision()
+    await LoanApplicationAggregate.validate_contributing_sessions(
+        store, cmd.application_id, list(cmd.contributing)
+    )
 
     rec = cmd.recommendation.upper()
     if cmd.confidence_score < 0.6:
@@ -326,8 +389,13 @@ async def handle_generate_decision(cmd: GenerateDecisionCommand, store: EventSto
         model_versions=dict(cmd.model_versions),
     )
     stream = f"loan-{cmd.application_id}"
-    v = await store.stream_version(stream)
-    return await store.append(stream, [ev], expected_version=v)
+    return await store.append(
+        stream,
+        [ev],
+        expected_version=app.version,
+        correlation_id=cmd.correlation_id,
+        causation_id=cmd.causation_id,
+    )
 
 
 @dataclass(frozen=True)
@@ -337,11 +405,20 @@ class HumanReviewCompletedCommand:
     override: bool
     final_decision: str
     override_reason: str | None
+    correlation_id: str | None = None
+    causation_id: str | None = None
 
 
 async def handle_human_review_completed(cmd: HumanReviewCompletedCommand, store: EventStore) -> int:
     if cmd.override and not cmd.override_reason:
-        raise DomainError("override_reason required when override is true")
+        raise DomainError(
+            "override_reason required when override is true",
+            code="OVERRIDE_REASON_REQUIRED",
+            field="override_reason",
+            suggested_action="provide_override_reason_or_set_override_false",
+        )
+    app = await LoanApplicationAggregate.load(store, cmd.application_id)
+    app.assert_pending_human_review()
     stream = f"loan-{cmd.application_id}"
     ev = HumanReviewCompleted(
         application_id=cmd.application_id,
@@ -351,8 +428,13 @@ async def handle_human_review_completed(cmd: HumanReviewCompletedCommand, store:
         override_reason=cmd.override_reason,
         reviewed_at=datetime.now(timezone.utc),
     )
-    v = await store.stream_version(stream)
-    return await store.append(stream, [ev], expected_version=v)
+    return await store.append(
+        stream,
+        [ev],
+        expected_version=app.version,
+        correlation_id=cmd.correlation_id,
+        causation_id=cmd.causation_id,
+    )
 
 
 @dataclass(frozen=True)
@@ -363,12 +445,13 @@ class FinalApplicationApprovedCommand:
     conditions: list[str]
     approved_by: str
     effective_date: str
+    correlation_id: str | None = None
+    causation_id: str | None = None
 
 
 async def handle_application_approved(cmd: FinalApplicationApprovedCommand, store: EventStore) -> int:
-    comp = await ComplianceRecordAggregate.load(store, cmd.application_id)
-    comp.assert_can_clear()
     stream = f"loan-{cmd.application_id}"
+    app = await LoanApplicationAggregate.load(store, cmd.application_id)
     ev = ApplicationApproved(
         application_id=cmd.application_id,
         approved_amount_usd=cmd.approved_amount_usd,
@@ -377,9 +460,13 @@ async def handle_application_approved(cmd: FinalApplicationApprovedCommand, stor
         approved_by=cmd.approved_by,
         effective_date=cmd.effective_date,
     )
-    app = await LoanApplicationAggregate.load(store, cmd.application_id)
-    v = await store.stream_version(stream)
-    return await store.append(stream, [ev], expected_version=v)
+    return await store.append(
+        stream,
+        [ev],
+        expected_version=app.version,
+        correlation_id=cmd.correlation_id,
+        causation_id=cmd.causation_id,
+    )
 
 
 @dataclass(frozen=True)
@@ -388,16 +475,24 @@ class ApplicationDeclinedCommand:
     decline_reasons: list[str]
     declined_by: str
     adverse_action_notice_required: bool
+    correlation_id: str | None = None
+    causation_id: str | None = None
 
 
 async def handle_application_declined(cmd: ApplicationDeclinedCommand, store: EventStore) -> int:
     stream = f"loan-{cmd.application_id}"
+    app = await LoanApplicationAggregate.load(store, cmd.application_id)
+    app.assert_declined_pending()
     ev = ApplicationDeclined(
         application_id=cmd.application_id,
         decline_reasons=cmd.decline_reasons,
         declined_by=cmd.declined_by,
         adverse_action_notice_required=cmd.adverse_action_notice_required,
     )
-    app = await LoanApplicationAggregate.load(store, cmd.application_id)
-    v = await store.stream_version(stream)
-    return await store.append(stream, [ev], expected_version=v)
+    return await store.append(
+        stream,
+        [ev],
+        expected_version=app.version,
+        correlation_id=cmd.correlation_id,
+        causation_id=cmd.causation_id,
+    )
