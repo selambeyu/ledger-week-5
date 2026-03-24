@@ -13,8 +13,7 @@ from collections.abc import AsyncIterator, Callable
 from datetime import datetime, timezone
 from typing import Any
 
-import asyncpg
-
+from src.db import AsyncConnection, Pool, Record
 from src.models.events import BaseEvent, OptimisticConcurrencyError, StoredEvent, StreamMetadata
 
 logger = logging.getLogger(__name__)
@@ -40,7 +39,7 @@ def _json_dumps(data: dict[str, Any]) -> str:
 
 
 async def _insert_events_and_outbox(
-    conn: asyncpg.Connection,
+    conn: AsyncConnection,
     *,
     stream_id: str,
     events: list[BaseEvent],
@@ -93,7 +92,7 @@ async def _insert_events_and_outbox(
 class EventStore:
     def __init__(
         self,
-        pool: asyncpg.Pool,
+        pool: Pool,
         *,
         upcaster: Upcaster | None = None,
         outbox_destination: str = DEFAULT_OUTBOX_DESTINATION,
@@ -103,7 +102,7 @@ class EventStore:
         self._outbox_destination = outbox_destination
 
     @property
-    def pool(self) -> asyncpg.Pool:
+    def pool(self) -> Pool:
         return self._pool
 
     def _apply_upcast(self, row: StoredEvent) -> StoredEvent:
@@ -111,7 +110,7 @@ class EventStore:
             return row
         return self._upcaster(row)
 
-    def _row_to_stored(self, row: asyncpg.Record) -> StoredEvent:
+    def _row_to_stored(self, row: Record) -> StoredEvent:
         return StoredEvent(
             event_id=row["event_id"],
             stream_id=row["stream_id"],

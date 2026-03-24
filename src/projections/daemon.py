@@ -5,8 +5,7 @@ import logging
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
-import asyncpg
-
+from src.db import AsyncConnection, Pool, Record
 from src.models.events import StoredEvent
 
 if TYPE_CHECKING:
@@ -19,10 +18,10 @@ class Projection(Protocol):
     name: str
     subscribed: frozenset[str]
 
-    async def apply(self, conn: asyncpg.Connection, event: StoredEvent) -> None: ...
+    async def apply(self, conn: AsyncConnection, event: StoredEvent) -> None: ...
 
 
-def _stored_from_row(row: asyncpg.Record) -> StoredEvent:
+def _stored_from_row(row: Record) -> StoredEvent:
     return StoredEvent(
         event_id=row["event_id"],
         stream_id=row["stream_id"],
@@ -48,8 +47,8 @@ class ProjectionDaemon:
     ) -> None:
         pool = store.pool
         if pool is None:
-            raise TypeError("ProjectionDaemon requires EventStore backed by asyncpg.Pool")
-        self._pool: asyncpg.Pool = pool
+            raise TypeError("ProjectionDaemon requires EventStore backed by database Pool")
+        self._pool: Pool = pool
         self._store = store
         self._projections = projections
         self._poll_interval_ms = poll_interval_ms
@@ -57,7 +56,7 @@ class ProjectionDaemon:
         self._max_retries = max_retries
         self._running = False
 
-    async def _ensure_checkpoints(self, conn: asyncpg.Connection) -> dict[str, int]:
+    async def _ensure_checkpoints(self, conn: AsyncConnection) -> dict[str, int]:
         out: dict[str, int] = {}
         for p in self._projections:
             await conn.execute(

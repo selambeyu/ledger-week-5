@@ -4,7 +4,8 @@ import json
 from datetime import datetime
 from typing import Any
 
-import asyncpg
+from src.db import AsyncConnection, Pool
+
 
 from src.models.events import StoredEvent
 
@@ -24,7 +25,7 @@ class ComplianceAuditView:
         }
     )
 
-    async def apply(self, conn: asyncpg.Connection, event: StoredEvent) -> None:
+    async def apply(self, conn: AsyncConnection, event: StoredEvent) -> None:
         app_id = event.payload.get("application_id")
         if not app_id:
             return
@@ -132,7 +133,7 @@ class ComplianceAuditView:
             )
 
     @staticmethod
-    async def get_projection_lag_ms(pool: asyncpg.Pool) -> float:
+    async def get_projection_lag_ms(pool: Pool) -> float:
         async with pool.acquire() as conn:
             head = await conn.fetchrow(
                 "SELECT recorded_at FROM events ORDER BY global_position DESC LIMIT 1"
@@ -149,7 +150,7 @@ class ComplianceAuditView:
         return max(0.0, delta.total_seconds() * 1000.0)
 
     @staticmethod
-    async def get_current_compliance(pool: asyncpg.Pool, application_id: str) -> dict[str, Any] | None:
+    async def get_current_compliance(pool: Pool, application_id: str) -> dict[str, Any] | None:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
                 "SELECT * FROM compliance_audit_current WHERE application_id = $1",
@@ -159,7 +160,7 @@ class ComplianceAuditView:
 
     @staticmethod
     async def get_compliance_at(
-        pool: asyncpg.Pool, application_id: str, ts: datetime
+        pool: Pool, application_id: str, ts: datetime
     ) -> dict[str, Any] | None:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(

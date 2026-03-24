@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import asyncpg
+from src.db import AsyncConnection
+
 
 from src.models.events import StoredEvent
 
 
-async def _refresh_ledger_rates(conn: asyncpg.Connection, agent_id: str, model_version: str) -> None:
+async def _refresh_ledger_rates(conn: AsyncConnection, agent_id: str, model_version: str) -> None:
     await conn.execute(
         """
         UPDATE agent_performance_ledger SET
@@ -35,7 +36,7 @@ class AgentPerformanceLedgerProjection:
         {"CreditAnalysisCompleted", "DecisionGenerated", "HumanReviewCompleted"}
     )
 
-    async def apply(self, conn: asyncpg.Connection, event: StoredEvent) -> None:
+    async def apply(self, conn: AsyncConnection, event: StoredEvent) -> None:
         if event.event_type == "CreditAnalysisCompleted":
             aid = event.payload.get("agent_id")
             mv = event.payload.get("model_version")

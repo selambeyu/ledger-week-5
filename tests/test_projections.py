@@ -6,8 +6,9 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from uuid import uuid4
 
-import asyncpg
 import pytest
+
+from src.db import Pool, create_pool
 
 from src.event_store import EventStore
 from src.models.events import ApplicationSubmitted
@@ -30,7 +31,7 @@ async def pg_pool():
     dsn = _dsn()
     if not dsn:
         pytest.skip("DATABASE_URL not set")
-    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=4)
+    pool = await create_pool(dsn, min_size=1, max_size=4)
     try:
         async with pool.acquire() as conn:
             await _apply_schema(conn)
@@ -40,7 +41,7 @@ async def pg_pool():
 
 
 @pytest.mark.asyncio
-async def test_daemon_catches_up_and_lag_ms_small(pg_pool: asyncpg.Pool) -> None:
+async def test_daemon_catches_up_and_lag_ms_small(pg_pool: Pool) -> None:
     store = EventStore(pg_pool)
     daemon = ProjectionDaemon(
         store,
@@ -87,7 +88,7 @@ async def test_daemon_catches_up_and_lag_ms_small(pg_pool: asyncpg.Pool) -> None
 
 
 @pytest.mark.asyncio
-async def test_rebuild_from_scratch_replays(pg_pool: asyncpg.Pool) -> None:
+async def test_rebuild_from_scratch_replays(pg_pool: Pool) -> None:
     if os.environ.get("LEDGER_ALLOW_DESTRUCTIVE_REBUILD") != "1":
         pytest.skip("set LEDGER_ALLOW_DESTRUCTIVE_REBUILD=1 to run destructive rebuild test")
     store = EventStore(pg_pool)

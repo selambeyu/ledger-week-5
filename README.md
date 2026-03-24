@@ -53,7 +53,7 @@ Concurrency and Gas Town tests use `InMemoryEventStore`. With **`DATABASE_URL`**
 ```python
 import asyncio
 import os
-import asyncpg
+from src.db import create_pool
 from src.event_store import EventStore
 from src.projections import (
     ApplicationSummaryProjection,
@@ -64,7 +64,7 @@ from src.projections import (
 
 async def main():
     dsn = os.environ["DATABASE_URL"]
-    pool = await asyncpg.create_pool(dsn)
+    pool = await create_pool(dsn)
     store = EventStore(pool)
     daemon = ProjectionDaemon(
         store,

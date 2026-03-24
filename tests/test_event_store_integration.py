@@ -7,8 +7,9 @@ from decimal import Decimal
 from pathlib import Path
 from uuid import uuid4
 
-import asyncpg
 import pytest
+
+from src.db import AsyncConnection, Pool, create_pool
 
 from src.event_store import EventStore
 from src.models.events import ApplicationSubmitted, CreditAnalysisCompleted, OptimisticConcurrencyError
@@ -18,7 +19,7 @@ def _dsn() -> str | None:
     return os.environ.get("DATABASE_URL")
 
 
-async def _apply_schema(conn: asyncpg.Connection) -> None:
+async def _apply_schema(conn: AsyncConnection) -> None:
     sql = Path(__file__).resolve().parents[1] / "src" / "schema.sql"
     raw = sql.read_text()
     for stmt in raw.split(";"):
@@ -33,7 +34,7 @@ async def pg_pool():
     dsn = _dsn()
     if not dsn:
         pytest.skip("DATABASE_URL not set")
-    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=2)
+    pool = await create_pool(dsn, min_size=1, max_size=2)
     try:
         async with pool.acquire() as conn:
             await _apply_schema(conn)
@@ -43,7 +44,7 @@ async def pg_pool():
 
 
 @pytest.mark.asyncio
-async def test_postgres_append_and_load_stream(pg_pool: asyncpg.Pool) -> None:
+async def test_postgres_append_and_load_stream(pg_pool: Pool) -> None:
     store = EventStore(pg_pool)
     app_id = f"int-{uuid4().hex[:12]}"
     stream = f"loan-{app_id}"
@@ -64,7 +65,7 @@ async def test_postgres_append_and_load_stream(pg_pool: asyncpg.Pool) -> None:
 
 
 @pytest.mark.asyncio
-async def test_postgres_concurrent_append_occ(pg_pool: asyncpg.Pool) -> None:
+async def test_postgres_concurrent_append_occ(pg_pool: Pool) -> None:
     store = EventStore(pg_pool)
     app_id = f"occ-{uuid4().hex[:12]}"
     stream = f"loan-{app_id}"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-import asyncpg
+from src.db import AsyncConnection
+
 
 from src.models.events import StoredEvent
 
@@ -23,7 +24,7 @@ class ApplicationSummaryProjection:
         }
     )
 
-    async def apply(self, conn: asyncpg.Connection, event: StoredEvent) -> None:
+    async def apply(self, conn: AsyncConnection, event: StoredEvent) -> None:
         app_id = event.payload.get("application_id")
         if not app_id:
             return
