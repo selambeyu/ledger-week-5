@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from src.db import AsyncConnection, Pool
+from src.db import AsyncConnection, Pool, Record
 
+if TYPE_CHECKING:
+    from src.event_store import EventStore
 
 from src.models.events import StoredEvent
 
@@ -131,6 +135,111 @@ class ComplianceAuditView:
                 event.global_position,
                 json.dumps(state, default=str),
             )
+
+    def _stored_from_row(self, row: Record) -> StoredEvent:
+        # Mirrors the row->StoredEvent conversion used by ProjectionDaemon,
+        # but scoped to this single projection file.
+        return StoredEvent(
+            event_id=row["event_id"],
+            stream_id=row["stream_id"],
+            stream_position=int(row["stream_position"]),
+            global_position=int(row["global_position"]),
+            event_type=row["event_type"],
+            event_version=int(row["event_version"]),
+            payload=dict(row["payload"]),
+            metadata=dict(row["metadata"]),
+            recorded_at=row["recorded_at"],
+        )
+
+    async def rebuild_from_scratch(
+        self,
+        store: "EventStore",
+        *,
+        batch_size: int = 500,
+        max_retries: int = 3,
+    ) -> None:
+        """
+        Phase 3 doc helper: truncate this projection and re-apply events from scratch.
+
+        Note: This method only rebuilds `compliance_audit` and does not touch other projections.
+        """
+        pool = store.pool
+        if pool is None:
+            raise TypeError("ComplianceAuditView.rebuild_from_scratch requires a database-backed store")
+
+        logger = logging.getLogger(__name__)
+
+        async with pool.acquire() as conn:
+            await conn.execute(
+                "TRUNCATE compliance_audit_current, compliance_audit_snapshots"
+            )
+            await conn.execute(
+                """
+                INSERT INTO projection_checkpoints (projection_name, last_position, last_event_recorded_at)
+                VALUES ($1, 0, NULL)
+                ON CONFLICT (projection_name) DO UPDATE SET
+                    last_position = 0,
+                    last_event_recorded_at = NULL,
+                    updated_at = NOW()
+                """,
+                self.name,
+            )
+
+        last_pos = 0
+        while True:
+            async with pool.acquire() as conn:
+                rows = await conn.fetch(
+                    """
+                    SELECT event_id, stream_id, stream_position, global_position, event_type,
+                           event_version, payload, metadata, recorded_at
+                    FROM events
+                    WHERE global_position > $1
+                    ORDER BY global_position ASC
+                    LIMIT $2
+                    """,
+                    last_pos,
+                    batch_size,
+                )
+                if not rows:
+                    break
+
+                for row in rows:
+                    ev = self._stored_from_row(row)
+                    async with conn.transaction():
+                        if ev.event_type in self.subscribed:
+                            for attempt in range(max_retries):
+                                try:
+                                    await self.apply(conn, ev)
+                                    break
+                                except Exception:
+                                    logger.exception(
+                                        "projection=%s global_position=%s attempt=%s",
+                                        self.name,
+                                        ev.global_position,
+                                        attempt + 1,
+                                    )
+                            else:
+                                logger.error(
+                                    "skipping event for projection=%s gp=%s",
+                                    self.name,
+                                    ev.global_position,
+                                )
+
+                        await conn.execute(
+                            """
+                            UPDATE projection_checkpoints
+                            SET last_position = $2,
+                                last_event_recorded_at = $3,
+                                updated_at = NOW()
+                            WHERE projection_name = $1
+                            """,
+                            self.name,
+                            ev.global_position,
+                            ev.recorded_at,
+                        )
+                        last_pos = ev.global_position
+
+            await asyncio.sleep(0)
 
     @staticmethod
     async def get_projection_lag_ms(pool: Pool) -> float:

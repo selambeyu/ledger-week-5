@@ -117,9 +117,9 @@ class ApplicationSummaryProjection:
             await conn.execute(
                 """
                 INSERT INTO application_summary (
-                    application_id, compliance_status, last_event_type, last_event_at, updated_at
+                    application_id, state, compliance_status, last_event_type, last_event_at, updated_at
                 )
-                VALUES ($1, $2, $3, $4, NOW())
+                VALUES ($1, 'COMPLIANCE_REVIEW', $2, $3, $4, NOW())
                 ON CONFLICT (application_id) DO UPDATE SET
                     compliance_status = EXCLUDED.compliance_status,
                     last_event_type = EXCLUDED.last_event_type,
