@@ -7,6 +7,7 @@ class ComplianceRecordAggregate:
     def __init__(self, application_id: str) -> None:
         self.application_id = application_id
         self.version: int = -1
+        self.regulation_set_version: str | None = None
         self.checks_required: frozenset[str] = frozenset()
         self.passed: set[str] = set()
         self.failed: set[str] = set()
@@ -28,8 +29,25 @@ class ComplianceRecordAggregate:
 
     def _on_ComplianceCheckRequested(self, event: StoredEvent) -> None:
         req = frozenset(event.payload.get("checks_required") or [])
+        rsv = event.payload.get("regulation_set_version")
         if self.checks_required and req != self.checks_required:
-            raise DomainError("Regulation set / checks changed mid-flight")
+            raise DomainError(
+                "Regulation set / checks changed mid-flight",
+                code="COMPLIANCE_SET_CHANGED",
+            )
+        if self.regulation_set_version and rsv != self.regulation_set_version:
+            raise DomainError(
+                "Regulation set version changed mid-flight",
+                code="COMPLIANCE_SET_VERSION_CHANGED",
+                details={
+                    "existing": self.regulation_set_version,
+                    "requested": rsv,
+                },
+            )
+        # If the stream was previously initialized, keep the original regulation version.
+        # This prevents silent switching between regulation versions mid-flight.
+        if self.regulation_set_version is None:
+            self.regulation_set_version = rsv
         self.checks_required = req
 
     def _on_ComplianceRulePassed(self, event: StoredEvent) -> None:

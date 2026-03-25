@@ -34,11 +34,13 @@ class LoanApplicationAggregate:
     @classmethod
     async def load(cls, store: EventStore, application_id: str) -> LoanApplicationAggregate:
         stream_id = f"loan-{application_id}"
-        events = await store.load_stream(stream_id)
         agg = cls(application_id)
+        # Replay compliance first so any DecisionGenerated / ApplicationApproved invariants
+        # can be validated while applying the loan event stream.
+        agg._replay_compliance(await store.load_stream(f"compliance-{application_id}"))
+        events = await store.load_stream(stream_id)
         for ev in events:
             agg._apply(ev)
-        agg._replay_compliance(await store.load_stream(f"compliance-{application_id}"))
         return agg
 
     def _replay_compliance(self, events: list[StoredEvent]) -> None:
@@ -122,9 +124,9 @@ class LoanApplicationAggregate:
             self.credit_superseded_by_override = True
         fd = (event.payload.get("final_decision") or "").upper()
         if fd in ("APPROVED", "APPROVE"):
-            self.state = "FINAL_APPROVED"
+            self.state = "APPROVED_PENDING_HUMAN"
         else:
-            self.state = "FINAL_DECLINED"
+            self.state = "DECLINED_PENDING_HUMAN"
 
     def _on_ApplicationApproved(self, event: StoredEvent) -> None:
         self._require_transition({"APPROVED_PENDING_HUMAN", "FINAL_APPROVED"})

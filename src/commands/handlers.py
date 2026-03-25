@@ -24,6 +24,7 @@ from src.models.events import (
     DecisionGenerated,
     DomainError,
     FraudScreeningCompleted,
+    HumanReviewRequested,
     HumanReviewCompleted,
 )
 
@@ -282,6 +283,16 @@ async def handle_compliance_check_requested(
             },
             suggested_action="use_consistent_checks_or_new_application",
         )
+    if agg.regulation_set_version and cmd.regulation_set_version != agg.regulation_set_version:
+        raise DomainError(
+            "Regulation set version changed mid-flight",
+            code="COMPLIANCE_SET_VERSION_CHANGED",
+            details={
+                "existing": agg.regulation_set_version,
+                "requested": cmd.regulation_set_version,
+            },
+            suggested_action="use_consistent_regulation_set_version_or_new_application",
+        )
     ev = ComplianceCheckRequested(
         application_id=cmd.application_id,
         regulation_set_version=cmd.regulation_set_version,
@@ -389,12 +400,24 @@ async def handle_generate_decision(cmd: GenerateDecisionCommand, store: EventSto
         model_versions=dict(cmd.model_versions),
     )
     stream = f"loan-{cmd.application_id}"
-    return await store.append(
+    v = await store.append(
         stream,
         [ev],
         expected_version=app.version,
         correlation_id=cmd.correlation_id,
         causation_id=cmd.causation_id,
+    )
+    review_requested = HumanReviewRequested(
+        application_id=cmd.application_id,
+        requested_by=cmd.orchestrator_agent_id,
+        reason=f"orchestrator_recommendation={rec}",
+    )
+    return await store.append(
+        stream,
+        [review_requested],
+        expected_version=v,
+        correlation_id=cmd.correlation_id,
+        causation_id=str(ev.event_id),
     )
 
 
@@ -405,6 +428,7 @@ class HumanReviewCompletedCommand:
     override: bool
     final_decision: str
     override_reason: str | None
+    finalize_if_declined: bool = True
     correlation_id: str | None = None
     causation_id: str | None = None
 
@@ -428,13 +452,54 @@ async def handle_human_review_completed(cmd: HumanReviewCompletedCommand, store:
         override_reason=cmd.override_reason,
         reviewed_at=datetime.now(timezone.utc),
     )
-    return await store.append(
+    pos = await store.append(
         stream,
         [ev],
         expected_version=app.version,
         correlation_id=cmd.correlation_id,
         causation_id=cmd.causation_id,
     )
+    final = (cmd.final_decision or "").upper()
+    current = await LoanApplicationAggregate.load(store, cmd.application_id)
+    if final not in {"APPROVED", "APPROVE", "DECLINED", "DECLINE"}:
+        raise DomainError(
+            "final_decision must be APPROVED or DECLINED",
+            code="INVALID_FINAL_DECISION",
+            field="final_decision",
+            details={"value": cmd.final_decision},
+            suggested_action="set_final_decision_to_approved_or_declined",
+        )
+    if final in {"APPROVED", "APPROVE"}:
+        approved = ApplicationApproved(
+            application_id=cmd.application_id,
+            approved_amount_usd=current.requested_amount_usd or Decimal("0"),
+            interest_rate=0.12,
+            conditions=[],
+            approved_by=cmd.reviewer_id,
+            effective_date=datetime.now(timezone.utc).date().isoformat(),
+        )
+        return await store.append(
+            stream,
+            [approved],
+            expected_version=current.version,
+            correlation_id=cmd.correlation_id,
+            causation_id=str(ev.event_id),
+        )
+    if final in {"DECLINED", "DECLINE"} and cmd.finalize_if_declined:
+        declined = ApplicationDeclined(
+            application_id=cmd.application_id,
+            decline_reasons=[cmd.override_reason or "human reviewer declined application"],
+            declined_by=cmd.reviewer_id,
+            adverse_action_notice_required=True,
+        )
+        return await store.append(
+            stream,
+            [declined],
+            expected_version=current.version,
+            correlation_id=cmd.correlation_id,
+            causation_id=str(ev.event_id),
+        )
+    return pos
 
 
 @dataclass(frozen=True)
