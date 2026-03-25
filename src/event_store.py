@@ -15,6 +15,8 @@ from typing import Any
 
 from src.db import AsyncConnection, Pool, Record
 from src.models.events import BaseEvent, OptimisticConcurrencyError, StoredEvent, StreamMetadata
+from src.upcasting.enrich import enrich_decision_model_versions
+from src.upcasting.upcasters import build_default_registry
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,8 @@ def _aggregate_type_for_stream(stream_id: str) -> str:
         return "ComplianceRecord"
     if stream_id.startswith("audit-"):
         return "AuditLedger"
+    if stream_id.startswith("docpkg-"):
+        return "DocumentPackage"
     return "Unknown"
 
 
@@ -98,7 +102,7 @@ class EventStore:
         outbox_destination: str = DEFAULT_OUTBOX_DESTINATION,
     ) -> None:
         self._pool = pool
-        self._upcaster = upcaster
+        self._upcaster = upcaster or build_default_registry().apply
         self._outbox_destination = outbox_destination
 
     @property
@@ -222,6 +226,8 @@ class EventStore:
         stream_id: str,
         from_position: int = 0,
         to_position: int | None = None,
+        *,
+        apply_upcast: bool = True,
     ) -> list[StoredEvent]:
         q = (
             "SELECT event_id, stream_id, stream_position, global_position, event_type, "
@@ -238,7 +244,11 @@ class EventStore:
             rows = await conn.fetch(q, *args)
         out: list[StoredEvent] = []
         for row in rows:
-            out.append(self._apply_upcast(self._row_to_stored(row)))
+            se = self._row_to_stored(row)
+            if apply_upcast:
+                se = self._apply_upcast(se)
+                se = await enrich_decision_model_versions(self, se)
+            out.append(se)
         return out
 
     async def load_all(
@@ -280,7 +290,10 @@ class EventStore:
             if not rows:
                 break
             for row in rows:
-                yield self._apply_upcast(self._row_to_stored(row))
+                se = self._row_to_stored(row)
+                se = self._apply_upcast(se)
+                se = await enrich_decision_model_versions(self, se)
+                yield se
             pos = int(rows[-1]["global_position"])
             if len(rows) < batch_size:
                 break
@@ -431,11 +444,20 @@ class InMemoryEventStore:
         stream_id: str,
         from_position: int = 0,
         to_position: int | None = None,
+        *,
+        apply_upcast: bool = True,
     ) -> list[StoredEvent]:
         items = [e for e in self._streams.get(stream_id, []) if e.stream_position >= from_position]
         if to_position is not None:
             items = [e for e in items if e.stream_position <= to_position]
-        return [self._apply_upcast(e.model_copy(deep=True)) for e in items]
+        out: list[StoredEvent] = []
+        for e in items:
+            se = e.model_copy(deep=True)
+            if apply_upcast:
+                se = self._apply_upcast(se)
+                se = await enrich_decision_model_versions(self, se)
+            out.append(se)
+        return out
 
     async def load_all(
         self,
@@ -449,7 +471,9 @@ class InMemoryEventStore:
                 continue
             if event_types and e.event_type not in event_types:
                 continue
-            batch.append(self._apply_upcast(e.model_copy(deep=True)))
+            ue = self._apply_upcast(e.model_copy(deep=True))
+            ue = await enrich_decision_model_versions(self, ue)
+            batch.append(ue)
             if len(batch) >= batch_size:
                 for x in batch:
                     yield x

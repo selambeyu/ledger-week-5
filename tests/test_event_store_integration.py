@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -123,3 +124,86 @@ async def test_postgres_concurrent_append_occ(pg_pool: Pool) -> None:
     events = await store.load_stream(stream)
     assert len(events) == 4
     assert events[-1].stream_position == 4
+
+
+@pytest.mark.asyncio
+async def test_postgres_default_store_applies_upcaster_chain(pg_pool: Pool) -> None:
+    store = EventStore(pg_pool)  # default registry should be active
+    app_id = f"up-{uuid4().hex[:12]}"
+    stream = f"loan-{app_id}"
+    async with pg_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO event_streams (stream_id, aggregate_type, current_version)
+            VALUES ($1, 'LoanApplication', 1)
+            ON CONFLICT (stream_id) DO UPDATE SET current_version = EXCLUDED.current_version
+            """,
+            stream,
+        )
+        await conn.execute(
+            """
+            INSERT INTO events (
+                event_id, stream_id, stream_position, event_type, event_version, payload, metadata
+            ) VALUES (
+                gen_random_uuid(), $1, 1, 'DecisionGenerated', 1, $2::jsonb, '{}'::jsonb
+            )
+            """,
+            stream,
+            '{"application_id":"x","orchestrator_agent_id":"o","recommendation":"REFER","confidence_score":0.5,"decision_basis_summary":"legacy"}',
+        )
+    loaded = await store.load_stream(stream)
+    assert len(loaded) == 1
+    assert loaded[0].event_type == "DecisionGenerated"
+    assert loaded[0].event_version == 2
+    assert loaded[0].payload.get("model_versions") == {}
+
+
+@pytest.mark.asyncio
+async def test_postgres_upcast_immutability_raw_row_unchanged(pg_pool: Pool) -> None:
+    store = EventStore(pg_pool)
+    app_id = f"im-{uuid4().hex[:12]}"
+    stream = f"loan-{app_id}"
+    v1_payload = {
+        "application_id": app_id,
+        "agent_id": "a",
+        "session_id": "s",
+        "risk_tier": "LOW",
+        "recommended_limit_usd": "1000",
+        "analysis_duration_ms": 10,
+        "input_data_hash": "h",
+    }
+    async with pg_pool.acquire() as conn:
+        await conn.execute(
+            """
+            INSERT INTO event_streams (stream_id, aggregate_type, current_version)
+            VALUES ($1, 'LoanApplication', 1)
+            ON CONFLICT (stream_id) DO UPDATE SET current_version = EXCLUDED.current_version
+            """,
+            stream,
+        )
+        await conn.execute(
+            """
+            INSERT INTO events (
+                event_id, stream_id, stream_position, event_type, event_version, payload, metadata
+            ) VALUES (
+                gen_random_uuid(), $1, 1, 'CreditAnalysisCompleted', 1, $2::jsonb, '{}'::jsonb
+            )
+            """,
+            stream,
+            json.dumps(v1_payload),
+        )
+        row_before = await conn.fetchrow(
+            "SELECT payload::text AS pt, event_version FROM events WHERE stream_id = $1 AND stream_position = 1",
+            stream,
+        )
+    loaded = await store.load_stream(stream)
+    assert loaded[0].event_type == "CreditAnalysisCompleted"
+    assert loaded[0].event_version == 2
+    assert loaded[0].payload.get("regulatory_basis")
+    async with pg_pool.acquire() as conn:
+        row_after = await conn.fetchrow(
+            "SELECT payload::text AS pt, event_version FROM events WHERE stream_id = $1 AND stream_position = 1",
+            stream,
+        )
+    assert row_before["pt"] == row_after["pt"]
+    assert int(row_before["event_version"]) == int(row_after["event_version"]) == 1
