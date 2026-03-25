@@ -118,6 +118,52 @@ class CreditAnalysisRequested(BaseEvent):
     priority: str = "NORMAL"
 
 
+class DocumentFormatValidated(BaseEvent):
+    event_type: ClassVar[str] = "DocumentFormatValidated"
+    application_id: str
+    document_type: str
+    document_path: str
+    mime_type: str
+    format_valid: bool
+    validation_notes: list[str] = Field(default_factory=list)
+
+
+class ExtractionStarted(BaseEvent):
+    event_type: ClassVar[str] = "ExtractionStarted"
+    application_id: str
+    document_type: str
+    document_path: str
+    extractor: str
+
+
+class ExtractionCompleted(BaseEvent):
+    event_type: ClassVar[str] = "ExtractionCompleted"
+    application_id: str
+    document_type: str
+    document_path: str
+    facts: dict[str, Any] = Field(default_factory=dict)
+    field_confidence: dict[str, float] = Field(default_factory=dict)
+    extraction_notes: list[str] = Field(default_factory=list)
+
+
+class QualityAssessmentCompleted(BaseEvent):
+    event_type: ClassVar[str] = "QualityAssessmentCompleted"
+    application_id: str
+    overall_confidence: float
+    is_coherent: bool
+    anomalies: list[str] = Field(default_factory=list)
+    critical_missing_fields: list[str] = Field(default_factory=list)
+    reextraction_recommended: bool = False
+    auditor_notes: str = ""
+
+
+class PackageReadyForAnalysis(BaseEvent):
+    event_type: ClassVar[str] = "PackageReadyForAnalysis"
+    application_id: str
+    quality_gate_passed: bool
+    ready_at: datetime
+
+
 class CreditAnalysisCompleted(BaseEvent):
     event_type: ClassVar[str] = "CreditAnalysisCompleted"
     event_version: int = 2
@@ -125,11 +171,12 @@ class CreditAnalysisCompleted(BaseEvent):
     agent_id: str
     session_id: str
     model_version: str
-    confidence_score: float
+    confidence_score: float | None = None
     risk_tier: str
     recommended_limit_usd: Decimal
     analysis_duration_ms: int
     input_data_hash: str
+    regulatory_basis: str | None = None
 
 
 class FraudScreeningCompleted(BaseEvent):
@@ -180,6 +227,13 @@ class DecisionGenerated(BaseEvent):
     model_versions: dict[str, str] = Field(default_factory=dict)
 
 
+class HumanReviewRequested(BaseEvent):
+    event_type: ClassVar[str] = "HumanReviewRequested"
+    application_id: str
+    requested_by: str
+    reason: str
+
+
 class HumanReviewCompleted(BaseEvent):
     event_type: ClassVar[str] = "HumanReviewCompleted"
     application_id: str
@@ -218,13 +272,94 @@ class AgentContextLoaded(BaseEvent):
     model_version: str
 
 
+class AgentSessionStarted(BaseEvent):
+    event_type: ClassVar[str] = "AgentSessionStarted"
+    session_id: str
+    agent_type: str
+    model_version: str
+    context_source: str
+    context_token_count: int = 0
+
+
+class AgentInputValidated(BaseEvent):
+    event_type: ClassVar[str] = "AgentInputValidated"
+    session_id: str
+    agent_type: str
+    inputs_validated: list[str] = Field(default_factory=list)
+    validation_duration_ms: int
+
+
+class AgentInputValidationFailed(BaseEvent):
+    event_type: ClassVar[str] = "AgentInputValidationFailed"
+    session_id: str
+    agent_type: str
+    missing_inputs: list[str] = Field(default_factory=list)
+    validation_errors: list[str] = Field(default_factory=list)
+
+
+class AgentNodeExecuted(BaseEvent):
+    event_type: ClassVar[str] = "AgentNodeExecuted"
+    session_id: str
+    agent_type: str
+    node_name: str
+    node_sequence: int
+    input_keys: list[str] = Field(default_factory=list)
+    output_keys: list[str] = Field(default_factory=list)
+    llm_called: bool = False
+    llm_tokens_input: int | None = None
+    llm_tokens_output: int | None = None
+    llm_cost_usd: float | None = None
+    duration_ms: int
+
+
+class AgentToolCalled(BaseEvent):
+    event_type: ClassVar[str] = "AgentToolCalled"
+    session_id: str
+    agent_type: str
+    tool_name: str
+    tool_input_summary: str
+    tool_output_summary: str
+    tool_duration_ms: int
+
+
+class AgentOutputWritten(BaseEvent):
+    event_type: ClassVar[str] = "AgentOutputWritten"
+    session_id: str
+    agent_type: str
+    events_written: list[dict[str, Any]] = Field(default_factory=list)
+    output_summary: str = ""
+
+
+class AgentSessionCompleted(BaseEvent):
+    event_type: ClassVar[str] = "AgentSessionCompleted"
+    session_id: str
+    agent_type: str
+    total_nodes_executed: int
+    total_llm_calls: int = 0
+    total_tokens_used: int = 0
+    total_cost_usd: float = 0.0
+    next_agent_triggered: str | None = None
+
+
+class AgentSessionFailed(BaseEvent):
+    event_type: ClassVar[str] = "AgentSessionFailed"
+    session_id: str
+    agent_type: str
+    error_type: str
+    error_message: str
+    last_successful_node: str | None = None
+    recoverable: bool = True
+
+
 class AuditIntegrityCheckRun(BaseEvent):
     event_type: ClassVar[str] = "AuditIntegrityCheckRun"
+    entity_type: str
     entity_id: str
     check_timestamp: datetime
     events_verified_count: int
     integrity_hash: str
     previous_hash: str | None = None
+    primary_stream_position_through: int = 0
 
 
 EVENT_TYPES: dict[str, type[BaseEvent]] = {
@@ -232,16 +367,30 @@ EVENT_TYPES: dict[str, type[BaseEvent]] = {
     for cls in (
         ApplicationSubmitted,
         CreditAnalysisRequested,
+        DocumentFormatValidated,
+        ExtractionStarted,
+        ExtractionCompleted,
+        QualityAssessmentCompleted,
+        PackageReadyForAnalysis,
         CreditAnalysisCompleted,
         FraudScreeningCompleted,
         ComplianceCheckRequested,
         ComplianceRulePassed,
         ComplianceRuleFailed,
         DecisionGenerated,
+        HumanReviewRequested,
         HumanReviewCompleted,
         ApplicationApproved,
         ApplicationDeclined,
         AgentContextLoaded,
+        AgentSessionStarted,
+        AgentInputValidated,
+        AgentInputValidationFailed,
+        AgentNodeExecuted,
+        AgentToolCalled,
+        AgentOutputWritten,
+        AgentSessionCompleted,
+        AgentSessionFailed,
         AuditIntegrityCheckRun,
     )
 }
