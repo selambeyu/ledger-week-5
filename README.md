@@ -85,3 +85,39 @@ asyncio.run(main())
 - `await ComplianceAuditView.get_compliance_at(pool, app_id, ts)` — regulatory time-travel using snapshot rows  
 - `await ComplianceAuditView.get_projection_lag_ms(pool)` — compliance projection lag in ms  
 
+## MCP Server
+
+Start MCP HTTP endpoint (default `127.0.0.1:8765`, path `/mcp`). The same process runs **`ProjectionDaemon.run_forever()`** so application/compliance/agent projections catch up automatically.
+
+```bash
+set -a; source .env; set +a
+uv run python scripts/run_mcp.py
+```
+
+Optional env overrides:
+
+- `MCP_HOST` (default `127.0.0.1`)
+- `MCP_PORT` (default `8765`)
+- `PROJECTION_POLL_INTERVAL_MS` (default `5000`) — daemon poll interval
+
+## Demo Dashboard (React)
+
+This is a polished client-facing UI that calls a small FastAPI demo server to run the full pipeline and showcase TRP1 features (OCC, upcasting, Gas Town recovery, what-if, temporal compliance).
+
+### Start the demo API
+
+```bash
+set -a; source .env; set +a
+uv run python scripts/run_demo_api.py
+```
+
+### Start the React dashboard
+
+```bash
+cd frontend/ledger-dashboard
+npm install
+npm run dev
+```
+
+By default the UI expects the API at `http://127.0.0.1:8000` (override with `VITE_API_BASE_URL`).
+
